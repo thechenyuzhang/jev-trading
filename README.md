@@ -51,6 +51,15 @@ Same Jev signals; parallel paper ledgers:
 
 See `out/<market>/live.json` (`pick_dist`, `book`, `shadows`).
 
+## Costs, residual shadow, baselines (campaign `G_net_fees_residual_7d`)
+
+- Every ledger is judged **net**: each fill pays fee + slippage per side under several scenarios
+  (crypto `low` 10+5bp, `mid` 25+5bp, `retail` 60+5bp = Coinbase Advanced <$10K taker; stock ≈0.3bp + 2/3.5/5bp slippage).
+  Net PnL = gross mark PnL − costs paid − estimated exit cost of open positions. See `cost_model` in `jev_trading/data/experiment.json`.
+- `R_residual` (crypto, not Jev-driven): fade large BTC/ETH-beta residual z-scores on a top-30 basket, low turnover (`jev_trading/residual.py`).
+- Baselines: `BASE_cash` (no trade) and random-entry books with matched turnover (`BASE_random_primary`, `BASE_random_R`).
+- Start a fresh campaign: `OPENROUTER_API_KEY=... scripts/start_campaign.sh` (key preflight, archives old `out/` books by moving them, detached runs + dashboard).
+
 ## Live dashboard
 
 ```bash

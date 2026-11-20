@@ -1,13 +1,123 @@
 {
-  "name": "jev_paper_G_primary_fade_fix_24h_2026_09_22",
-  "iteration": 10,
-  "goal": "G_primary_fade_fix_24h: crypto primary = exp_G_regime_mr WITH fade applied on primary path (bugfix: prior G_primary_24h never called apply_regime_fade on primary so G\u2261A). Stock primary stays exp_A_short. A\u2013H shadows unchanged. Fresh $10k books.",
+  "name": "jev_paper_G_net_fees_residual_7d_2026_11",
+  "campaign_id": "G_net_fees_residual_7d",
+  "iteration": 11,
+  "goal": "7-day paper campaign. Crypto primary = exp_G_regime_mr judged NET of realistic fees+slippage; new non-Jev shadow R_residual (BTC/ETH-beta residual z-score fade, low turnover) + long-only variant; fair baselines (no-trade cash, random-entry with matched turnover). Shadows A/F/H kept; B/C/D/E dropped. Stock primary exp_A_short (RTH only) with fees. Fresh $10k books.",
   "primary": "exp_G_regime_mr",
-  "lessons_ref": "docs/strategy-iteration-log.md \u2014 iteration 10 G primary fade fix",
+  "primary_by_market": {
+    "crypto": "exp_G_regime_mr",
+    "stock": "exp_A_short"
+  },
+  "lessons_ref": "docs/strategy-iteration-log.md — iteration 11 G_net_fees_residual_7d",
+  "dropped_variants": {
+    "exp_B_short_med": "deep red last waves (thin-book spikes)",
+    "exp_C_multi": "deep red last waves",
+    "exp_D_imbalance": "0 fills (trade_imbalance≈0 on lite quotes)",
+    "exp_E_exit_overlay": "~23x churn, deepest red; would be destroyed by fees"
+  },
+  "campaign": {
+    "duration_s": 604800,
+    "daily_window_s": 86400,
+    "paper_start_cash_usd": 10000,
+    "started_ts": null,
+    "ends_ts": null,
+    "note": "started_ts/ends_ts are stamped by scripts/start_campaign.sh into out/campaign.json and logs/campaigns/<campaign_id>.json at launch."
+  },
+  "success_criterion": {
+    "fixed_in_advance": true,
+    "rule": "A ledger WINS only if, at ends_ts, its NET PnL (mark-to-liquidation) beats BOTH the no-trade baseline (BASE_cash, $0) AND its random-entry baseline with matched turnover, under BOTH the 'retail' and the 'low' cost scenarios, AND its retail-net PnL change is positive on a majority (>=4 of 7) of the 24h daily windows. 'mid' scenario reported for information only.",
+    "random_baseline_for": {
+      "exp_G_regime_mr": "BASE_random_primary",
+      "exp_A_short": "BASE_random_primary",
+      "exp_F_inv_skew": "BASE_random_primary",
+      "exp_H_markout_veto": "BASE_random_primary",
+      "R_residual": "BASE_random_R",
+      "R_residual_long": "BASE_random_R"
+    },
+    "notes": "Random baselines are single seeded draws (seed in baselines.seed); treat a narrow margin over random as not a win."
+  },
+  "cost_model": {
+    "applies_to": "every fill on every ledger (entries and exits), per side, on fill notional; charged on top of crossing the quoted bid/ask. Net PnL also subtracts the exit cost of still-open gross notional (mark-to-liquidation).",
+    "crypto": {
+      "low": {
+        "fee_bps": 10.0,
+        "slippage_bps": 5.0,
+        "why": "Coinbase Advanced taker ~0.10% ($75M–$250M 30d tier) — optimistic pro case"
+      },
+      "mid": {
+        "fee_bps": 25.0,
+        "slippage_bps": 5.0,
+        "why": "Coinbase Advanced taker 0.25% ($50K–$100K 30d tier) — informational"
+      },
+      "retail": {
+        "fee_bps": 60.0,
+        "slippage_bps": 5.0,
+        "why": "Coinbase Advanced taker 0.60% (<$10K 30d tier) — real small retail"
+      }
+    },
+    "stock": {
+      "low": {
+        "fee_bps": 0.3,
+        "slippage_bps": 2.0,
+        "why": "commission-free broker; ~SEC fee+FINRA TAF ≈0.3bp; 2bp slippage on mega-caps"
+      },
+      "mid": {
+        "fee_bps": 0.3,
+        "slippage_bps": 3.5,
+        "why": "informational"
+      },
+      "retail": {
+        "fee_bps": 0.3,
+        "slippage_bps": 5.0,
+        "why": "commission-free retail with 5bp slippage/PFOF price impact"
+      }
+    },
+    "source": "Coinbase Advanced public fee schedule (taker 0.60% <$10K … 0.10% $75M–$250M), checked 2026-11-19"
+  },
+  "residual": {
+    "enabled_markets": [
+      "crypto"
+    ],
+    "books": {
+      "R_residual": {
+        "long_only": false
+      },
+      "R_residual_long": {
+        "long_only": true
+      }
+    },
+    "basket_n": 30,
+    "factors": [
+      "BTC-USD",
+      "ETH-USD"
+    ],
+    "bar_sec": 60,
+    "beta_window_bars": 120,
+    "z_window_bars": 15,
+    "min_bars": 120,
+    "entry_z": 2.0,
+    "exit_z": 0.5,
+    "stop_z": 4.5,
+    "min_hold_sec": 300,
+    "max_hold_sec": 3600,
+    "cooldown_sec": 900,
+    "max_positions": 8,
+    "max_entries_per_bar": 2,
+    "size_usd": 100,
+    "default_half_spread_bps": 3.0,
+    "max_spread_bps": 25.0,
+    "why": "Stat-arb lesson: trade residual after stripping common (BTC/ETH) move; strict costs; low turnover. Not Jev-driven."
+  },
+  "baselines": {
+    "seed": 20261119,
+    "BASE_cash": "no-trade, $10k cash, PnL 0 by construction",
+    "BASE_random_primary": "mirror_fill of the market primary: same fill count + notional, random symbol from Jev candidates, random side",
+    "BASE_random_R": "mirror_pos of R_residual: same entries/exits/hold times/size, random basket symbol, random side (crypto only)"
+  },
   "variants": {
     "exp_A_short": {
-      "role": "primary",
-      "why": "A: trade on short-horizon move only (~30s\u20131m) \u2014 stock primary this campaign; crypto shadow / baseline compare",
+      "role": "primary_stock",
+      "why": "A: trade on short-horizon Jev move only — stock primary (RTH only); crypto shadow / momentum baseline",
       "noul_min": 0.42,
       "dir_tail_min": 0.4,
       "toxicity_max": 2.0,
@@ -23,95 +133,6 @@
         "move"
       ],
       "block_1d_opposite": false
-    },
-    "exp_B_short_med": {
-      "role": "compare",
-      "why": "B: short + 5m + 10m move buckets must agree (reduce chase)",
-      "noul_min": 0.42,
-      "dir_tail_min": 0.4,
-      "toxicity_max": 2.0,
-      "max_notional_usd": 200,
-      "allowed_moves": [
-        "large_up",
-        "small_up",
-        "large_down",
-        "small_down"
-      ],
-      "size_mode": "jev_capped",
-      "require_agree": [
-        "move",
-        "move_5m",
-        "move_10m"
-      ],
-      "block_1d_opposite": false
-    },
-    "exp_C_multi": {
-      "role": "compare",
-      "why": "C: short+5m+10m+1h agree; block new risk if 1d trend opposite",
-      "noul_min": 0.42,
-      "dir_tail_min": 0.4,
-      "toxicity_max": 2.0,
-      "max_notional_usd": 200,
-      "allowed_moves": [
-        "large_up",
-        "small_up",
-        "large_down",
-        "small_down"
-      ],
-      "size_mode": "jev_capped",
-      "require_agree": [
-        "move",
-        "move_5m",
-        "move_10m",
-        "move_1h"
-      ],
-      "block_1d_opposite": true
-    },
-    "exp_D_imbalance": {
-      "role": "compare",
-      "why": "D: same as A entry, but trade_imbalance must agree (buy>ImbMin, sell<-ImbMin; missing/0 fails)",
-      "noul_min": 0.42,
-      "dir_tail_min": 0.4,
-      "toxicity_max": 2.0,
-      "max_notional_usd": 200,
-      "allowed_moves": [
-        "large_up",
-        "small_up",
-        "large_down",
-        "small_down"
-      ],
-      "size_mode": "jev_capped",
-      "require_agree": [
-        "move"
-      ],
-      "block_1d_opposite": false,
-      "imbalance_min": 0.15,
-      "require_imbalance_agree": true
-    },
-    "exp_E_exit_overlay": {
-      "role": "compare",
-      "why": "E: same as A entry + TP/time/trailing auto-exit overlay on this book only",
-      "noul_min": 0.42,
-      "dir_tail_min": 0.4,
-      "toxicity_max": 2.0,
-      "max_notional_usd": 200,
-      "allowed_moves": [
-        "large_up",
-        "small_up",
-        "large_down",
-        "small_down"
-      ],
-      "size_mode": "jev_capped",
-      "require_agree": [
-        "move"
-      ],
-      "block_1d_opposite": false,
-      "exit_overlay": true,
-      "take_profit_bps": 12,
-      "trail_arm_bps": 8,
-      "trail_drawdown_bps": 6,
-      "max_hold_sec_crypto": 900,
-      "max_hold_sec_stock": 1800
     },
     "exp_F_inv_skew": {
       "role": "compare",
@@ -139,7 +160,7 @@
     },
     "exp_G_regime_mr": {
       "role": "primary",
-      "why": "G: trend\u2192A momentum; chop\u2192fade large moves only, skip small, size cap 100 (crypto primary; fade now applied on primary path, not shadow-only)",
+      "why": "G: trend→A momentum; chop→fade large moves only, skip small, size cap 100 — crypto primary, now judged NET of fees+slippage",
       "noul_min": 0.42,
       "dir_tail_min": 0.4,
       "toxicity_max": 2.0,
@@ -186,9 +207,5 @@
       "markout_lookback_sec": 1800,
       "markout_min_fills": 3
     }
-  },
-  "primary_by_market": {
-    "crypto": "exp_G_regime_mr",
-    "stock": "exp_A_short"
   }
 }

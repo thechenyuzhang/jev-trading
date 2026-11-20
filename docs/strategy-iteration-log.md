@@ -1070,3 +1070,36 @@ Implement and observe:
 
 ### Next observe window
 - **None for this campaign.** Next wave starts only when human sets a new campaign id + ends_ts and restarts smokes. Prior books remain under `out/{crypto,stock}/` and archives; JSONL history append-only preserved.
+
+## 2026-11-19 22:10 PT · iteration 36 · CHANGE (new wave G_net_fees_residual_7d · net-of-fees judging · R_residual shadow · fair baselines)
+
+### Observed
+- Prior wave `G_primary_fade_fix_24h` (FINAL·KEEP, iter 35): crypto primary **G ≈ +$185.19 gross / 88 fills / ~22.9h**, A≈F +$129, H +$79, B/C/E deep red, D dead. **No fees were charged** in any ledger.
+- Re-scored G's FINAL book after the fact with the new cost model (88 fills, $8,900 turnover, ~$3,806 open gross notional, mark-to-liquidation): **low (15bp/side) ≈ +$166 · mid (30bp) ≈ +$147 · retail (65bp) ≈ +$103**. Still positive, but ~45% of the retail edge disappears, and the result rests mostly on one name (BONK short ≈ +$167 unrealized). One 24h window, one dominant trade ⇒ not evidence of a durable edge.
+- Literature check (Stanford stat-arb line): Guijarro-Ordonez/Pelger/Zanotti *Deep Learning Statistical Arbitrage* (Management Science 2026): Sharpe ≈4 gross → ≈1.1–1.2 after ~5bp turnover + 1bp short costs. *Attention Factors* (ICAIF 2025): ≈2.3 net, ≈1.45 in a 2026 Korea replication. Li/Papanicolaou *Stat-arb in rank space* (2024): strong at 2bp, edge likely gone near 5bp. All are daily-equity **backtests**, no live P&L.
+
+### Lessons learned
+1. **Costs decide the verdict.** Every paper ledger so far was gross; with Coinbase retail taker fees (0.60%) a 10–20bp-per-trade edge is negative. All ledgers must be judged net, under at least a retail and a low-cost scenario.
+2. **Residuals > raw direction.** The stat-arb papers trade what is left after stripping common factors; raw "chase the move" (A/B/C) and short-horizon churn (E) are exactly what costs destroy.
+3. **Low turnover is part of the strategy.** E (2.2k fills) proved churn is fatal; the residual shadow evaluates at most once per minute, caps entries/positions, and enforces min-hold + cooldown.
+4. **Need fair baselines.** "Positive" is not a win unless it beats no-trade *and* a random-entry book with the same turnover (and therefore the same cost drag).
+5. **One day is not a sample.** Require a majority of daily windows positive, not just the end total.
+
+### Strategy decision · CHANGE (fresh wave, fresh $10k books)
+- Campaign id **`G_net_fees_residual_7d`** (experiment `jev_paper_G_net_fees_residual_7d_2026_11`, iteration 11), duration **7 days**; `started_ts/ends_ts` are stamped at launch by `scripts/start_campaign.sh` into `out/campaign.json` + `logs/campaigns/<id>_<PT ts>.json`.
+- **Crypto:** primary **exp_G_regime_mr** (unchanged rules), shadows **A, F, H** (Jev), **R_residual** + **R_residual_long** (non-Jev), baselines **BASE_random_primary**, **BASE_random_R**, **BASE_cash**. **Dropped B, C, D, E.**
+- **Stock:** primary **exp_A_short** (RTH only), shadows F, G, H, baselines BASE_random_primary + BASE_cash.
+- **Cost model (per side, on every fill, on top of crossing bid/ask):** crypto low = 10bp fee + 5bp slip; mid = 25+5 (info only); retail = 60+5 (Coinbase Advanced <$10K/30d taker). Stock low = 0.3+2; mid = 0.3+3.5; retail = 0.3+5. Net PnL = gross mark PnL − costs paid − estimated exit cost on open gross notional.
+- **R_residual rules:** basket = top-30 Coinbase USD spot by 24h quote volume (stables/pegged excluded), frozen at start; factors BTC-USD + ETH-USD (never traded). 60s bars from one bulk public price call per tick. Rolling 120-bar no-intercept OLS beta to BTC & ETH; residual z = Σ residual over last 15 bars / (σ_resid·√15). Enter fade when |z| ≥ 2.0 (z>0 short, z<0 long), max 2 new names per bar, max 8 open, $100 each. Exit when |z| ≤ 0.5 after 5-min min hold, or 60-min time stop, or |z| ≥ 4.5 against us after min hold; 15-min per-symbol cooldown. `R_residual_long` = same signal, long-only (spot-realistic: Coinbase spot cannot short).
+- **Success criterion (fixed in advance):** a ledger WINS only if at ends_ts its net PnL beats BOTH `BASE_cash` ($0) AND its matched random baseline under BOTH `retail` and `low` scenarios, AND its retail-net PnL change is positive on ≥4 of 7 daily windows.
+
+### Code / config changes
+- `jev_trading/paper.py`: per-scenario cost charging on every fill (`cost_bps`, `costs_usd`, `turnover_usd`, `net_pnl()` mark-to-liquidation).
+- `jev_trading/residual.py` (new): `select_basket`, bulk `fetch_prices`, `ResidualStatArb`, `RandomMatched` (mirror_fill / mirror_pos).
+- `jev_trading/smoke.py`: cost-aware books, residual + baseline ledgers each tick (independent of Jev success), per-book net PnL in every decision line (`execution.pnl_net`, `residual`), daily-window tracker in `live.json`, tick memory capped (counters kept), atomic `live.json` writes; test knobs `JEV_ALLOW_NO_KEY`, `JEV_DECISION_ARCHIVE=0`, `JEV_RESID_OVERRIDES`.
+- `jev_trading/data/experiment.json`: new campaign, cost model, residual params, baselines, success criterion.
+- `dashboard/server.py`: net retail PnL headline, per-ledger turnover / gross / net low / net retail / retail fees / daily wins, Jev status, residual top-|z|.
+- `scripts/start_campaign.sh` (new): key preflight, archive (move) old scratch books, stamp campaign, detached crypto+stock runs + dashboard. `scripts/push_accum_data.sh` also stages `logs/campaigns/`.
+
+### Next observe window
+- **Blocked at launch:** the Jev/OpenRouter key on the box returns HTTP 401 "API key expired"; `start_campaign.sh` refuses to start (G/A/F/H would get zero fills, invalidating the comparison). Once a valid key is provided, run `OPENROUTER_API_KEY=... scripts/start_campaign.sh`; first reflect ~2h after launch (R_residual warms up for 120 bars ≈ 2h before trading). Daily reflects should report net-low / net-retail vs both baselines and the running daily-win count.

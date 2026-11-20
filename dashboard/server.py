@@ -125,10 +125,10 @@ HTML = r'''<!doctype html>
     </div>
   </div>
   <div class="card">
-    <div class="hd"><h2>对照账本 A–H</h2><span class="tiny">同一 Jev 信号 · A–H 不同执行规则</span></div>
+    <div class="hd"><h2>对照账本 · 扣费后净值</h2><span class="tiny" id="costNote">净 = 毛盈亏 − 已付手续费/滑点 − 未平仓的预计平仓成本</span></div>
     <div class="compare-wrap">
       <table>
-        <thead><tr><th>账本</th><th>门槛 / 上限</th><th>成交数</th><th>PnL</th><th>权益</th><th>现金</th><th>说明</th></tr></thead>
+        <thead><tr><th>账本</th><th>门槛 / 规则</th><th>成交数</th><th>换手 $</th><th>毛 PnL</th><th>净 low</th><th>净 retail</th><th>费用 retail</th><th>日胜 retail</th><th>说明</th></tr></thead>
         <tbody id="compare"></tbody>
       </table>
     </div>
@@ -204,17 +204,19 @@ function render(data) {
   document.getElementById('clock').textContent = new Date(data.now).toLocaleString();
   const c = data.campaign || {};
   document.getElementById('campaign').textContent = c.ends_ts
-    ? ('结束 ' + new Date(c.ends_ts).toLocaleString())
+    ? ((c.campaign || '') + ' · 开始 ' + new Date(c.started_ts).toLocaleString() + ' · 结束 ' + new Date(c.ends_ts).toLocaleString())
     : '无 campaign';
   const pill = document.getElementById('alivePill');
   pill.textContent = alive ? (market + ' 运行中') : (market + ' 已停');
   pill.className = 'pill ' + (alive ? 'alive' : 'dead');
   document.getElementById('lastTs').textContent = live.last_ts ? new Date(live.last_ts).toLocaleString() : '—';
 
-  const equity = book.equity, pnl = book.pnl, cash = book.cash, fills = book.fills;
+  const equity = book.equity, cash = book.cash, fills = book.fills;
+  const net = book.pnl_net || {};
+  const pnl = (net.retail != null) ? net.retail : book.pnl;
   document.getElementById('tickers').innerHTML = `
     <div class="ticker" id="tEquity"><div class="label">权益 Equity</div><div class="value">$${money(equity)}</div><div class="sub">ticks ${live.ticks_so_far ?? 0}</div></div>
-    <div class="ticker" id="tPnl"><div class="label">总盈亏 PnL</div><div class="value ${pnlClass(pnl)}">${pnl>0?'+':''}${money(pnl)}</div><div class="sub">主账本 ${book.label || 'exp_A_short'}</div></div>
+    <div class="ticker" id="tPnl"><div class="label">净盈亏 PnL (retail 扣费)</div><div class="value ${pnlClass(pnl)}">${pnl>0?'+':''}${money(pnl)}</div><div class="sub">毛 ${money(book.pnl_gross ?? book.pnl)} · 净 low ${money(net.low)} · ${book.label || ''}</div></div>
     <div class="ticker" id="tCash"><div class="label">现金 Cash</div><div class="value">$${money(cash)}</div><div class="sub">可用购买力</div></div>
     <div class="ticker" id="tFills"><div class="label">成交笔数</div><div class="value">${fills ?? 0}</div><div class="sub">B ${(live.decision_dist||{}).buy||0} / S ${(live.decision_dist||{}).sell||0} / H ${(live.decision_dist||{}).hold||0}</div></div>
   `;
@@ -241,7 +243,11 @@ function render(data) {
     <div class="cell"><div class="k">Dir Tail</div><div class="v">${fmt(a.dir_tail,3)}</div></div>
     <div class="cell"><div class="k">Toxicity</div><div class="v">${fmt(a.toxicity,2)}</div></div>
     <div class="cell"><div class="k">Edge</div><div class="v">${fmt(a.edge_score,2)}</div></div>
+    <div class="cell"><div class="k">Jev key</div><div class="v ${(live.jev_key_present===false || (live.jev_status||'ok')!=='ok')?'neg':''}">${live.jev_key_present===false?'缺失':(live.jev_status||'—')}</div></div>
+    ${live.residual ? `<div class="cell" style="grid-column: span 3"><div class="k">Residual top |z| (bars ${live.residual.bars_closed}${live.residual.warm?'':' · 预热中'})</div><div class="v" style="font-size:12px">${(live.residual.top_abs_z||[]).slice(0,5).map(x=>x[0].replace('-USD','')+' '+fmt(x[1],2)).join(' · ') || '—'}</div></div>` : ''}
   `;
+  const cbps = live.cost_bps_per_side || {};
+  document.getElementById('costNote').textContent = '每边成本(bps 手续费+滑点): ' + Object.entries(cbps).map(([k,v])=>k+' '+v).join(' / ') + ' · 净 = 毛 − 已付成本 − 未平仓预计平仓成本';
 
   // tape: prefer book.recent_fills, else derive from API tape
   const tape = (book.recent_fills && book.recent_fills.length)
@@ -276,7 +282,12 @@ function render(data) {
     </tr>
   `).join('') : `<tr><td colspan="7" class="muted">当前空仓</td></tr>`;
 
+  const daily = (live.daily || {}).books || {};
   document.getElementById('compare').innerHTML = bookRows(live).map(r => {
+    const rn = r.pnl_net || {};
+    const d = daily[r.id] || {};
+    const dayStr = d.completed_days != null ? `${(d.positive_completed_days||{}).retail ?? 0}/${d.completed_days}` : '—';
+    const isBase = r.kind === 'baseline';
     const agree = Array.isArray(r.gates?.require_agree) ? r.gates.require_agree.join('+') : (r.require_agree ? (Array.isArray(r.require_agree)?r.require_agree.join('+'):r.require_agree) : '—');
     const blk = (r.gates?.block_1d_opposite ?? r.block_1d_opposite) ? 'block1d' : 'no-block1d';
     const flags = [
@@ -286,17 +297,21 @@ function render(data) {
       r.fade_in_chop ? 'regime' : null,
       r.markout_veto ? 'markout' : null,
     ].filter(Boolean).join(',') || 'base';
+    const rule = r.kind ? (r.residual_rules || r.kind) : `≥${r.gates?.noul_min ?? '—'} / ≥${r.gates?.conf_min ?? '—'} · ≤$${r.gates?.max_notional_usd ?? '—'}<br/><span class="tiny">agree:${agree} · ${blk} · ${flags}</span>`;
     return `
-    <tr>
-      <td><b>${r.id}</b></td>
-      <td>≥${r.gates?.noul_min ?? '—'} / ≥${r.gates?.conf_min ?? '—'} · ≤$${r.gates?.max_notional_usd ?? '—'}<br/><span class="tiny">agree:${agree} · ${blk} · ${flags}</span></td>
+    <tr style="${isBase ? 'opacity:.75' : ''}">
+      <td><b>${r.id}</b>${isBase ? ' <span class="pill">基准</span>' : (r.kind==='residual' ? ' <span class="pill">残差</span>' : '')}</td>
+      <td style="white-space:normal;max-width:260px" class="tiny">${rule}</td>
       <td>${r.fills ?? 0}</td>
-      <td class="${pnlClass(r.pnl)}">${r.pnl>0?'+':''}${money(r.pnl)}</td>
-      <td>$${money(r.equity)}</td>
-      <td>$${money(r.cash)}</td>
+      <td>$${money(r.turnover_usd)}</td>
+      <td class="${pnlClass(r.pnl_gross ?? r.pnl)}">${(r.pnl_gross ?? r.pnl)>0?'+':''}${money(r.pnl_gross ?? r.pnl)}</td>
+      <td class="${pnlClass(rn.low)}"><b>${rn.low>0?'+':''}${money(rn.low)}</b></td>
+      <td class="${pnlClass(rn.retail)}"><b>${rn.retail>0?'+':''}${money(rn.retail)}</b></td>
+      <td>$${money((r.costs_usd||{}).retail ?? 0)}</td>
+      <td>${dayStr}</td>
       <td class="tiny" style="white-space:normal;max-width:320px">${r.why || '—'}</td>
     </tr>`;
-  }).join('') || `<tr><td colspan="7" class="muted">等待 live.json</td></tr>`;
+  }).join('') || `<tr><td colspan="10" class="muted">等待 live.json</td></tr>`;
 }
 
 async function refresh() {

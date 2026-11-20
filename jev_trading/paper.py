@@ -99,6 +99,35 @@ class Portfolio:
     fills: list[dict] = field(default_factory=list)
     trade_frac: float = 0.01  # unused when notional_usd is provided
     last_good_mids: dict[str, float] = field(default_factory=dict)
+    # Cost model: scenario -> all-in bps charged per side on fill notional (fee + slippage).
+    # Fills already cross the quoted spread (buy@ask / sell@bid); this is charged on top.
+    # Mechanics stay gross (cash/positions untouched); net = gross mark PnL - cumulative cost.
+    cost_bps: dict[str, float] = field(default_factory=dict)
+    costs_usd: dict[str, float] = field(default_factory=dict)
+    turnover_usd: float = 0.0
+
+    def charge_costs(self, notional: float) -> dict[str, float]:
+        n = abs(float(notional or 0.0))
+        self.turnover_usd += n
+        out: dict[str, float] = {}
+        for scn, bps in self.cost_bps.items():
+            c = n * float(bps) / 10_000.0
+            self.costs_usd[scn] = self.costs_usd.get(scn, 0.0) + c
+            out[scn] = round(c, 4)
+        return out
+
+    def net_pnl(self, mids: dict[str, float]) -> dict[str, float]:
+        """Net mark-to-liquidation PnL per cost scenario.
+
+        gross mark PnL - cumulative fee+slippage paid - estimated exit cost on open gross notional
+        (so an open book is not flattered by costs it has not paid yet).
+        """
+        gross = self.mark_pnl(mids)
+        open_gross = self.net_long_notional(mids) + self.net_short_notional(mids)
+        return {
+            scn: gross - float(self.costs_usd.get(scn, 0.0)) - open_gross * float(bps) / 10_000.0
+            for scn, bps in self.cost_bps.items()
+        }
 
     def remember_mids(self, mids: dict[str, float]) -> None:
         for sym, mid in mids.items():
@@ -232,6 +261,8 @@ class Portfolio:
             "notional_usd": round(qty * px, 2),
             **meta,
         }
+        if self.cost_bps:
+            fill["cost_usd"] = self.charge_costs(qty * px)
         self.fills.append(fill)
         return fill
 

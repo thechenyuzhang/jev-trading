@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import statistics
 import time
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ from .markets import (
     fetch_stock_universe,
 )
 from .paper import Portfolio
+from .residual import FACTORS, RandomMatched, ResidualStatArb, fetch_prices, select_basket
 
 def _load_experiment() -> dict[str, Any]:
     path = Path(__file__).resolve().parent / "data" / "experiment.json"
@@ -31,6 +33,59 @@ def _load_experiment() -> dict[str, Any]:
 
 
 EXPERIMENT = _load_experiment()
+
+
+def cost_bps_for_market(market_id: str) -> dict[str, float]:
+    """All-in per-side bps (fee + slippage) per scenario, from experiment.json cost_model."""
+    cm = (EXPERIMENT.get("cost_model") or {}).get(market_id) or {}
+    out: dict[str, float] = {}
+    for scn, row in cm.items():
+        if isinstance(row, dict):
+            out[scn] = float(row.get("fee_bps") or 0) + float(row.get("slippage_bps") or 0)
+    return out
+
+
+def _load_campaign(out: Path) -> dict[str, Any]:
+    """Campaign stamp written by scripts/start_campaign.sh (out/campaign.json)."""
+    for cand in (out.parent / "campaign.json", out / "campaign.json"):
+        try:
+            if cand.exists():
+                return json.loads(cand.read_text())
+        except Exception:
+            pass
+    return {}
+
+
+class DailyWindows:
+    """Net PnL at each 24h window boundary since campaign start (per book, per cost scenario)."""
+
+    def __init__(self, start_epoch: float, window_s: float = 86400.0) -> None:
+        self.start = float(start_epoch)
+        self.window = float(window_s)
+        self.marks: dict[int, dict[str, dict[str, float]]] = {}
+
+    def update(self, now_epoch: float, books: dict[str, "Portfolio"], mids: dict[str, float]) -> None:
+        d = int(max(0.0, now_epoch - self.start) // self.window)
+        if d not in self.marks:
+            self.marks[d] = {bid: {k: round(v, 4) for k, v in b.net_pnl(mids).items()} | {"gross": round(b.mark_pnl(mids), 4)}
+                             for bid, b in books.items()}
+
+    def report(self, books: dict[str, "Portfolio"], mids: dict[str, float], now_epoch: float) -> dict[str, Any]:
+        cur = {bid: {k: v for k, v in b.net_pnl(mids).items()} | {"gross": b.mark_pnl(mids)} for bid, b in books.items()}
+        days = sorted(self.marks)
+        out: dict[str, Any] = {"start_epoch": self.start, "window_s": self.window,
+                               "current_day": int(max(0.0, now_epoch - self.start) // self.window), "books": {}}
+        for bid in books:
+            per: dict[str, list[float]] = {}
+            for k, d in enumerate(days):
+                start_m = self.marks[d].get(bid) or {}
+                end_m = (self.marks[days[k + 1]].get(bid) if k + 1 < len(days) else cur.get(bid)) or {}
+                for scn, v0 in start_m.items():
+                    per.setdefault(scn, []).append(round(float(end_m.get(scn, v0)) - float(v0), 2))
+            pos_days = {scn: sum(1 for x in xs[:-1] if x > 0) for scn, xs in per.items()}  # completed days only
+            out["books"][bid] = {"daily_delta": per, "positive_completed_days": pos_days,
+                                 "completed_days": max(0, len(days) - 1)}
+        return out
 
 
 def _variant_list() -> list[dict[str, Any]]:
@@ -856,11 +911,20 @@ def _portfolio_snap(book: Portfolio, mids: dict[str, float]) -> dict[str, Any]:
                 "noul": f.get("noul"),
                 "dir_tail": f.get("dir_tail"),
                 "book": f.get("book"),
+                "cost_usd": f.get("cost_usd"),
+                "exit_reason": f.get("exit_reason"),
+                "z": f.get("z"),
             }
         )
+    net = book.net_pnl(mids) if getattr(book, "cost_bps", None) else {}
     return {
         "equity": round(book.equity(mids), 2),
         "pnl": round(book.mark_pnl(mids), 2),
+        "pnl_gross": round(book.mark_pnl(mids), 2),
+        "pnl_net": {k: round(v, 2) for k, v in net.items()},
+        "equity_net": {k: round(10_000.0 + v, 2) for k, v in net.items()},
+        "costs_usd": {k: round(v, 2) for k, v in (getattr(book, "costs_usd", {}) or {}).items()},
+        "turnover_usd": round(float(getattr(book, "turnover_usd", 0.0) or 0.0), 2),
         "fills": len(book.fills),
         "cash": round(book.cash, 2),
         "positions": {k: round(v, 8) for k, v in book.positions.items()},
@@ -877,6 +941,8 @@ def append_decision_log(out: Path, record: dict[str, Any]) -> None:
     line = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
     with (out / "decisions.jsonl").open("a", encoding="utf-8") as f:
         f.write(line)
+    if os.environ.get("JEV_DECISION_ARCHIVE", "1") == "0":  # smoke tests: keep durable archive clean
+        return
     archive = Path(__file__).resolve().parents[1] / "logs" / "raw_decisions"
     archive.mkdir(parents=True, exist_ok=True)
     market = str(record.get("market") or out.name)
@@ -897,23 +963,30 @@ def _checkpoint(
     mids: dict[str, float],
     universe: list[str],
     primary_variant: dict[str, Any] | None = None,
+    stats: dict[str, Any] | None = None,
+    extra_meta: dict[str, dict[str, Any]] | None = None,
+    extra_live: dict[str, Any] | None = None,
 ) -> None:
-    dist = {"buy": 0, "sell": 0, "hold": 0, "other": 0}
-    picks: dict[str, int] = {}
-    for x in ticks:
-        a = x.get("answers") or {}
-        d = a.get("direction")
-        if d in dist:
-            dist[d] += 1
-        else:
-            dist["other"] += 1
-        ps = a.get("pick_symbol") or "unknown"
-        picks[ps] = picks.get(ps, 0) + 1
+    if stats is not None:
+        dist = dict(stats.get("dist") or {})
+        picks = dict(stats.get("picks") or {})
+    else:
+        dist = {"buy": 0, "sell": 0, "hold": 0, "other": 0}
+        picks = {}
+        for x in ticks:
+            a = x.get("answers") or {}
+            d = a.get("direction")
+            if d in dist:
+                dist[d] += 1
+            else:
+                dist["other"] += 1
+            ps = a.get("pick_symbol") or "unknown"
+            picks[ps] = picks.get(ps, 0) + 1
     live = {
         "market": market_id,
         "universe": universe,
-        "ticks_so_far": len(ticks),
-        "started_ts": ticks[0]["ts"] if ticks else None,
+        "ticks_so_far": (stats or {}).get("n_ticks", len(ticks)),
+        "started_ts": (stats or {}).get("first_ts") or (ticks[0]["ts"] if ticks else None),
         "last_ts": ticks[-1]["ts"] if ticks else None,
         "latency_ms": {
             "n": len(latencies),
@@ -968,12 +1041,19 @@ def _checkpoint(
         snap["inv_skew"] = cfg.get("inv_skew")
         snap["fade_in_chop"] = cfg.get("fade_in_chop")
         snap["markout_veto"] = cfg.get("markout_veto")
+        em = (extra_meta or {}).get(sid)
+        if em:
+            snap.update(em)
         live["shadows"][sid] = snap
     if ticks:
         live["regime"] = ticks[-1].get("regime")
         live["trade_imbalance"] = ticks[-1].get("trade_imbalance")
         live["variant_pass"] = ticks[-1].get("variant_pass")
-    (out / "live.json").write_text(json.dumps(live, indent=2))
+    if extra_live:
+        live.update(extra_live)
+    tmp = out / "live.json.tmp"
+    tmp.write_text(json.dumps(live, indent=2))
+    tmp.replace(out / "live.json")
     (out / "recent_ticks.json").write_text(json.dumps(ticks[-200:], indent=2))
 
 
@@ -1002,18 +1082,21 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
     cfg["shadows"] = shadow_cfgs
 
     api_key = resolve_api_key()
-    if not api_key:
+    allow_no_key = os.environ.get("JEV_ALLOW_NO_KEY") == "1"
+    if not api_key and not allow_no_key:
         (out / "SUMMARY.md").write_text(
             f"# Blocked ({market_id})\n\nSet `OPENROUTER_API_KEY` or `TYPESAFE_API_KEY`.\n"
         )
         print(f"BLOCKED [{market_id}]: missing API key")
         return 2
+    if not api_key:
+        print(f"WARN [{market_id}]: no Jev API key — JEV_ALLOW_NO_KEY=1, Jev ledgers idle (market-only test)", flush=True)
 
     print(
         f"SMOKE [{market_id}] primary={primary_variant.get('id')} "
         f"shadows={len(shadow_cfgs)} pool={len(universe)} candidate_k={candidate_k} "
         f"gates noul>={cfg['noul_min']} dir_tail>={cfg['conf_min']} "
-        f"key_ok len={len(api_key)} duration={duration}s",
+        f"key_ok={bool(api_key)} duration={duration}s",
         flush=True,
     )
     started = datetime.now(timezone.utc).isoformat()
@@ -1046,8 +1129,122 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
             indent=2,
         )
     )
-    book = Portfolio()
-    shadow_books: dict[str, Portfolio] = {s["id"]: Portfolio() for s in shadow_cfgs}
+    cost_bps = cost_bps_for_market(market_id)
+    book = Portfolio(cost_bps=dict(cost_bps))
+    shadow_books: dict[str, Portfolio] = {s["id"]: Portfolio(cost_bps=dict(cost_bps)) for s in shadow_cfgs}
+
+    # --- non-Jev ledgers: residual stat-arb (crypto) + fair baselines ---
+    extra_meta: dict[str, dict[str, Any]] = {}
+    rcfg = dict(EXPERIMENT.get("residual") or {})
+    if os.environ.get("JEV_RESID_OVERRIDES"):  # test-only knob (e.g. short bars for smoke tests)
+        rcfg.update(json.loads(os.environ["JEV_RESID_OVERRIDES"]))
+    bcfg = EXPERIMENT.get("baselines") or {}
+    seed = int(bcfg.get("seed") or 20261119)
+    resid: ResidualStatArb | None = None
+    r_books: dict[str, dict[str, Any]] = {}
+    r_state: dict[str, dict[str, dict[str, Any]]] = {}
+    if market_id in (rcfg.get("enabled_markets") or []):
+        try:
+            basket = select_basket(int(rcfg.get("basket_n") or 30))
+        except Exception as ex:
+            errors_boot = str(ex)[:200]
+            print(f"WARN [{market_id}]: basket selection failed ({errors_boot}); using static universe head", flush=True)
+            basket = [x for x in universe if x not in FACTORS and not x.startswith(("USDT", "USDC", "DAI", "PYUSD"))][: int(rcfg.get("basket_n") or 30)]
+        resid = ResidualStatArb(basket, rcfg)
+        for rid, rb in (rcfg.get("books") or {"R_residual": {"long_only": False}}).items():
+            r_books[rid] = {"long_only": bool((rb or {}).get("long_only"))}
+            r_state[rid] = {}
+            shadow_books[rid] = Portfolio(cost_bps=dict(cost_bps))
+            extra_meta[rid] = {
+                "kind": "residual",
+                "why": (rcfg.get("why") or "residual stat-arb") + (" · LONG-ONLY (spot-realistic)" if r_books[rid]["long_only"] else " · long+short"),
+                "max_notional_usd": float(rcfg.get("size_usd") or 100),
+                "residual_rules": f"z{int(rcfg.get('z_window_bars',15))}m vs beta{int(rcfg.get('beta_window_bars',120))}m BTC/ETH · in |z|>={rcfg.get('entry_z',2.0)} · out |z|<={rcfg.get('exit_z',0.5)} / {int(float(rcfg.get('max_hold_sec',3600))/60)}m / stop {rcfg.get('stop_z',4.5)} · ${rcfg.get('size_usd',100)} · max {rcfg.get('max_positions',8)}",
+            }
+        shadow_books["BASE_random_R"] = Portfolio(cost_bps=dict(cost_bps))
+        extra_meta["BASE_random_R"] = {"kind": "baseline", "why": bcfg.get("BASE_random_R") or "random mirror of R_residual"}
+    shadow_books["BASE_random_primary"] = Portfolio(cost_bps=dict(cost_bps))
+    extra_meta["BASE_random_primary"] = {"kind": "baseline", "why": (bcfg.get("BASE_random_primary") or "random mirror of primary") + f" ({primary_variant.get('id')})"}
+    shadow_books["BASE_cash"] = Portfolio(cost_bps=dict(cost_bps))
+    extra_meta["BASE_cash"] = {"kind": "baseline", "why": bcfg.get("BASE_cash") or "no-trade cash"}
+    rand_primary = RandomMatched(seed)
+    rand_r = RandomMatched(seed + 1)
+
+    camp = _load_campaign(out)
+    try:
+        camp_start = datetime.fromisoformat(str(camp.get("started_ts"))).timestamp() if camp.get("started_ts") else time.time()
+    except Exception:
+        camp_start = time.time()
+    daily = DailyWindows(camp_start, float((EXPERIMENT.get("campaign") or {}).get("daily_window_s") or 86400))
+    stats: dict[str, Any] = {"n_ticks": 0, "first_ts": None, "dist": {"buy": 0, "sell": 0, "hold": 0, "other": 0}, "picks": {}}
+    TICK_KEEP = 1500
+    run_meta_extra = {
+        "campaign": camp,
+        "cost_bps_per_side": cost_bps,
+        "residual_basket": resid.basket if resid else None,
+        "residual_params": rcfg if resid else None,
+        "baseline_seed": seed,
+        "extra_ledgers": extra_meta,
+        "jev_key_present": bool(api_key),
+    }
+    try:
+        rm = json.loads((out / "run_meta.json").read_text())
+        rm.update(run_meta_extra)
+        (out / "run_meta.json").write_text(json.dumps(rm, indent=2))
+    except Exception:
+        pass
+    jev_status: dict[str, Any] = {"last": None}
+    all_books = lambda: {primary_variant["id"]: book, **shadow_books}  # noqa: E731
+
+    def extra_live(mids_now: dict[str, float]) -> dict[str, Any]:
+        now_e = time.time()
+        daily.update(now_e, all_books(), mids_now)
+        return {
+            "campaign": camp,
+            "cost_bps_per_side": cost_bps,
+            "cost_model": (EXPERIMENT.get("cost_model") or {}).get(market_id),
+            "success_criterion": EXPERIMENT.get("success_criterion"),
+            "daily": daily.report(all_books(), mids_now, now_e),
+            "residual": (resid.summary() | {"basket": resid.basket}) if resid else None,
+            "jev_key_present": bool(api_key),
+            "jev_status": jev_status.get("last"),
+        }
+
+    def ckpt(mids_now: dict[str, float]) -> None:
+        _checkpoint(
+            out,
+            market_id=market_id,
+            ticks=ticks,
+            latencies=latencies,
+            errors=errors,
+            book=book,
+            shadow_books=shadow_books,
+            shadow_cfgs=shadow_cfgs,
+            mids=mids_now,
+            universe=universe,
+            primary_variant=primary_variant,
+            stats=stats,
+            extra_meta=extra_meta,
+            extra_live=extra_live(mids_now),
+        )
+
+    def note_tick(t: dict[str, Any]) -> None:
+        stats["n_ticks"] += 1
+        if stats["first_ts"] is None:
+            stats["first_ts"] = t.get("ts")
+        a = t.get("answers") or {}
+        if a:
+            d = a.get("direction")
+            stats["dist"][d if d in stats["dist"] else "other"] += 1
+            ps = a.get("pick_symbol") or "unknown"
+            stats["picks"][ps] = stats["picks"].get(ps, 0) + 1
+        ticks.append(t)
+        if len(ticks) > TICK_KEEP:
+            del ticks[: len(ticks) - TICK_KEEP]
+
+    def net_map() -> dict[str, dict[str, float]]:
+        return {bid: {k: round(v, 2) for k, v in b.net_pnl(last_mids).items()} for bid, b in all_books().items()}
+
     exit_state = ExitOverlayState()
     markout_tracker = MarkoutTracker()
     ticks: list[dict] = []
@@ -1079,6 +1276,46 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
             time.sleep(interval)
             continue
 
+        # --- non-Jev ledgers: residual stat-arb (bar-close only) + its random mirror ---
+        residual_fills: dict[str, list[dict[str, Any]]] = {}
+        if resid is not None:
+            try:
+                rpx = fetch_prices(resid.symbols)
+                bar_closed = resid.update(time.time(), rpx)
+                if bar_closed:
+                    now_r = time.time()
+                    for rid, rb in r_books.items():
+                        fl = resid.step(shadow_books[rid], now_r, snaps, r_state[rid],
+                                        long_only=rb["long_only"], book_id=rid, tick_i=i)
+                        if fl:
+                            residual_fills[rid] = fl
+                    for rf in residual_fills.get("R_residual", []):
+                        mf = rand_r.mirror_pos(
+                            shadow_books["BASE_random_R"], rf,
+                            lambda sym: resid._quote(sym, snaps), resid.basket,
+                            book_id="BASE_random_R", tick_i=i,
+                        )
+                        if mf:
+                            residual_fills.setdefault("BASE_random_R", []).append(mf)
+                    # residual books mark at basket last prices
+                    for rid in list(r_books) + ["BASE_random_R"]:
+                        shadow_books[rid].remember_mids(rpx)
+                    book.remember_mids(rpx)
+            except Exception as ex:
+                errors.append({"i": i, "stage": "residual", "error": str(ex)[:300]})
+            tick["residual"] = {
+                "bars_closed": resid.bars_closed,
+                "fills": {k: [{"symbol": f.get("symbol"), "side": f.get("side"), "notional_usd": f.get("notional_usd"),
+                               "z": f.get("z"), "exit_reason": f.get("exit_reason")} for f in v]
+                          for k, v in residual_fills.items()},
+            }
+            if residual_fills:
+                tick["residual"]["top_abs_z"] = resid.summary().get("top_abs_z")
+            # keep residual marks in the shared mark map so all ledgers value positions consistently
+            for sym, px in resid.last_px.items():
+                if sym not in mids:
+                    last_mids[sym] = px
+
         outer_bps, neutral_bps = vol_bands(snaps)
         tick["candidates"] = candidates
         tick["return_buckets_bps"] = {"outer": outer_bps, "neutral": neutral_bps}
@@ -1107,15 +1344,19 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
             outer_bps=outer_bps,
             neutral_bps=neutral_bps,
         )
-        resp, latency_ms = call_jev(api_key, state, questions)
+        if api_key:
+            resp, latency_ms = call_jev(api_key, state, questions)
+        else:
+            resp, latency_ms = {"error": True, "status": "no_api_key", "body": "JEV_ALLOW_NO_KEY market-only"}, 0.0
         latencies.append(latency_ms)
+        jev_status["last"] = ("ok" if not resp.get("error") else f"error {resp.get('status')}")
         tick["latency_ms"] = round(latency_ms, 1)
         tick["mids"] = {c: mids[c] for c in candidates if c in mids}
 
         if resp.get("error"):
             errors.append({"i": i, "stage": "jev", **{k: resp[k] for k in resp if k != "error"}})
             tick["jev_error"] = {k: resp[k] for k in resp if k != "error"}
-            ticks.append(tick)
+            note_tick(tick)
             append_decision_log(
                 out,
                 {
@@ -1127,22 +1368,12 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
                     "error": True,
                     "jev_error": tick.get("jev_error"),
                     "latency_ms": tick.get("latency_ms"),
+                    "residual": tick.get("residual"),
+                    "pnl_net": net_map(),
                 },
             )
             if i == 1 or i % 6 == 0:
-                _checkpoint(
-                    out,
-                    market_id=market_id,
-                    ticks=ticks,
-                    latencies=latencies,
-                    errors=errors,
-                    book=book,
-                    shadow_books=shadow_books,
-                    shadow_cfgs=shadow_cfgs,
-                    mids=last_mids,
-                    universe=universe,
-                    primary_variant=primary_variant,
-                )
+                ckpt(last_mids)
             time.sleep(interval)
             continue
 
@@ -1326,6 +1557,13 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
                         "fade_applied": bool(primary_variant.get("fade_in_chop")),
                     },
                 )
+            if fill:
+                rf_p = rand_primary.mirror_fill(
+                    shadow_books["BASE_random_primary"], fill, snaps, list(candidates),
+                    max_open=max_open, sym_cap=sym_cap, book_id="BASE_random_primary", tick_i=i,
+                )
+                if rf_p:
+                    shadow_fills["BASE_random_primary"] = rf_p
             for scfg in shadow_cfgs:
                 sid = scfg["id"]
                 # G regime fade may invert direction / size
@@ -1482,7 +1720,7 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
                 )
             )
         tick["variant_pass"] = variant_pass
-        ticks.append(tick)
+        note_tick(tick)
         append_decision_log(
             out,
             {
@@ -1532,6 +1770,8 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
                     "equity": tick.get("equity"),
                     "pnl": tick.get("pnl"),
                     "shadow_pnl": tick.get("shadow_pnl"),
+                    "pnl_net": net_map(),
+                    "residual": tick.get("residual"),
                 },
             },
         )
@@ -1548,19 +1788,7 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
             flush=True,
         )
         if i == 1 or i % 6 == 0:
-            _checkpoint(
-                out,
-                market_id=market_id,
-                ticks=ticks,
-                latencies=latencies,
-                errors=errors,
-                book=book,
-                shadow_books=shadow_books,
-                shadow_cfgs=shadow_cfgs,
-                mids=mids,
-                universe=universe,
-                primary_variant=primary_variant,
-            )
+            ckpt(last_mids)
         time.sleep(interval)
 
     try:
@@ -1569,17 +1797,8 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
     except Exception:
         final_mids = last_mids
 
-    dist = {"buy": 0, "sell": 0, "hold": 0, "other": 0}
-    picks: dict[str, int] = {}
-    for t in ticks:
-        a = t.get("answers") or {}
-        d = a.get("direction")
-        if d in dist:
-            dist[d] += 1
-        else:
-            dist["other"] += 1
-        ps = a.get("pick_symbol") or "unknown"
-        picks[ps] = picks.get(ps, 0) + 1
+    dist = dict(stats["dist"])
+    picks: dict[str, int] = dict(stats["picks"])
 
     results = {
         "mode": "dry_run_smoke_universe",
@@ -1607,28 +1826,20 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
         "shadow_books": {
             sid: {
                 **_portfolio_snap(sb, final_mids),
-                "noul_min": next(s["noul_min"] for s in shadow_cfgs if s["id"] == sid),
-                "conf_min": next(s["conf_min"] for s in shadow_cfgs if s["id"] == sid),
+                "noul_min": next((s["noul_min"] for s in shadow_cfgs if s["id"] == sid), None),
+                "conf_min": next((s["conf_min"] for s in shadow_cfgs if s["id"] == sid), None),
+                **(extra_meta.get(sid) or {}),
             }
             for sid, sb in shadow_books.items()
         },
         "decision_dist": dist,
         "pick_dist": picks,
     }
+    results["pnl_net"] = {bid: {k: round(v, 2) for k, v in b.net_pnl({**last_mids, **final_mids}).items()} for bid, b in all_books().items()}
+    results["daily"] = daily.report(all_books(), {**last_mids, **final_mids}, time.time())
+    results["n_ticks"] = stats["n_ticks"]
     (out / "results.json").write_text(json.dumps(results, indent=2))
-    _checkpoint(
-        out,
-        market_id=market_id,
-        ticks=ticks,
-        latencies=latencies,
-        errors=errors,
-        book=book,
-        shadow_books=shadow_books,
-        shadow_cfgs=shadow_cfgs,
-        mids=final_mids,
-        universe=universe,
-        primary_variant=primary_variant,
-    )
+    ckpt({**last_mids, **final_mids})
 
     shadow_lines = "\n".join(
         f"- Shadow `{sid}` (noul>={sc['noul_min']}, dir_tail>={sc['conf_min']}): "
@@ -1642,7 +1853,7 @@ def run_smoke(market_id: str, *, duration_s: float | None = None, out_dir: Path 
 - Pool size: {len(universe)} · candidate_k={candidate_k}
 - Strategy: {cfg['strategy_hint']}
 - Duration: ~{duration}s / interval ~{interval}s
-- Ticks: {len(ticks)}
+- Ticks: {stats['n_ticks']}
 - Latency ms: min={results['latency_ms']['min']} avg={results['latency_ms']['avg']} max={results['latency_ms']['max']}
 - Pick dist: {picks}
 - Decisions: {dist}

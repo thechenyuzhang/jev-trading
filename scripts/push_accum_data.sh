@@ -35,6 +35,8 @@ done
 
 # Strategy iteration log must remain append-only in working tree (already)
 git add -A docs/strategy-iteration-log.md logs/raw_decisions/*.jsonl logs/raw_decisions/README.md logs/snapshots || true
+# Campaign stamps (one new file per launch)
+if [[ -d logs/campaigns ]]; then git add logs/campaigns || true; fi
 
 # Refuse destructive staging of deleted jsonl if any
 if git diff --cached --name-status | grep -E '^D\s+.*\.jsonl$' >/dev/null; then
