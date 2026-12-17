@@ -9,3 +9,9 @@ SUMMARY.md
 *.log
 .DS_Store
 out/
+
+# Local development files
+*.py[cod]
+.pytest_cache/
+!.env.example
+!.env.sample

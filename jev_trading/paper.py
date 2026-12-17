@@ -1,6 +1,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
+
+
+def _valid_mid(value: object) -> float | None:
+    """Leave the last usable price intact when a quote is missing or malformed."""
+    if isinstance(value, bool) or not isinstance(value, (str, float, int)):
+        return None
+    try:
+        price = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return price if isfinite(price) and price > 0 else None
 
 
 @dataclass
@@ -16,12 +28,10 @@ class Book:
     last_good_mid: float | None = None
 
     def _mid(self, mid: float) -> float:
-        if mid and mid > 0:
-            self.last_good_mid = float(mid)
-            return float(mid)
-        if self.last_good_mid and self.last_good_mid > 0:
-            return float(self.last_good_mid)
-        return 0.0
+        price = _valid_mid(mid)
+        if price is not None:
+            self.last_good_mid = price
+        return _valid_mid(self.last_good_mid) or 0.0
 
     def equity(self, mid: float) -> float:
         m = self._mid(mid)
@@ -44,13 +54,12 @@ class Book:
         notional_usd: float | None = None,
     ) -> dict | None:
         px = ask if side == "buy" else bid
-        if mid and mid > 0:
-            self.last_good_mid = float(mid)
+        self._mid(mid)
         if notional_usd is None:
             notional = self.equity(mid) * self.trade_frac
         else:
             notional = float(notional_usd)
-        if notional < 1 or px <= 0:
+        if not isfinite(notional) or notional < 1 or not isfinite(px) or px <= 0:
             return None
         if side == "buy":
             notional = min(notional, max(0.0, self.cash * 0.99))
@@ -131,22 +140,14 @@ class Portfolio:
 
     def remember_mids(self, mids: dict[str, float]) -> None:
         for sym, mid in mids.items():
-            try:
-                m = float(mid)
-            except (TypeError, ValueError):
-                continue
-            if m > 0:
-                self.last_good_mids[sym] = m
+            self.mark_mid(sym, mid)
 
     def mark_mid(self, symbol: str, mid: float | None = None) -> float:
-        try:
-            m = float(mid) if mid is not None else 0.0
-        except (TypeError, ValueError):
-            m = 0.0
-        if m > 0:
-            self.last_good_mids[symbol] = m
-            return m
-        return float(self.last_good_mids.get(symbol) or 0.0)
+        price = _valid_mid(mid)
+        if price is not None:
+            self.last_good_mids[symbol] = price
+            return price
+        return _valid_mid(self.last_good_mids.get(symbol)) or 0.0
 
     def equity(self, mids: dict[str, float]) -> float:
         self.remember_mids(mids)
@@ -208,8 +209,7 @@ class Portfolio:
         notional_usd: float | None = None,
     ) -> dict | None:
         px = ask if side == "buy" else bid
-        if mid and mid > 0:
-            self.last_good_mids[symbol] = float(mid)
+        self.mark_mid(symbol, mid)
         mids = {symbol: mid}
         for s in self.positions:
             mids.setdefault(s, self.last_good_mids.get(s) or self.avg_entry.get(s, 0.0))
@@ -217,7 +217,7 @@ class Portfolio:
             notional = self.equity(mids) * self.trade_frac
         else:
             notional = float(notional_usd)
-        if notional < 1 or px <= 0:
+        if not isfinite(notional) or notional < 1 or not isfinite(px) or px <= 0:
             return None
         if side == "buy":
             notional = min(notional, max(0.0, self.cash * 0.99))
@@ -288,7 +288,7 @@ class Portfolio:
             side = "buy"
             px = float(ask or m or 0)
             notional = abs(pos) * px
-        if notional < 1 or px <= 0:
+        if not isfinite(notional) or notional < 1 or not isfinite(px) or px <= 0:
             return None
         meta = dict(meta or {})
         meta.setdefault("exit", True)

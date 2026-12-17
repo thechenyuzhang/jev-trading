@@ -1,72 +1,82 @@
-# jev-trading
+# Jev · Comparing paper ledgers on the same signals
 
-Paper-trading (dry-run) smokes that feed a **symbol universe** into [Jev](https://openrouter.ai/~typesafe/jev-latest) via **OpenRouter**. Each tick Jev **picks one symbol** (or `none`), then decides direction.
+A strategy that looks useful before costs can lose its entire margin
+through turnover. This experiment asks a narrower question. Given the
+same stream of decisions, which paper books still beat both cash and a
+turnover-matched random baseline after estimated costs?
 
-Crypto and stock stay **separate** processes / strategies.
+The repository records simulations only. No result here establishes
+live execution quality or future returns.
 
-## Design principles (autoresearch / RSI-style)
+## A two-unit example you can check offline
 
-We treat paper trading like a small **auto-research** lab (Karpathy-style loop), not a single hard-coded strategy.
+Suppose a paper book holds two units entered at 49, now marked at 50.
+Gross profit is 2.00. With 0.10 in costs already recorded and a simulated
+10 basis points to exit a position worth 100, net profit is **1.80**.
+Reading the snapshot twice should give the same answer.
 
-1. **Parallel strategy wars.** Each tick, the same Jev answers feed many compare ledgers at once (today A–H; the set can grow). Think model wars / factorial waves: try different hypotheses in parallel instead of hill-climbing one book.
-2. **Fixed, comparable campaigns.** A campaign has a clear `ends_ts` / duration, fresh paper books (e.g. $10k), and shared logs so variants are judged under the same wall-clock window.
-3. **Hourly reflect → keep or change.** On a schedule, an agent reviews fills, marks, and decisions: which calls looked right, which looked wrong, and why. Lessons go into `docs/strategy-iteration-log.md` (Observed / Lessons / Decision `CHANGE` | `KEEP` | `OBSERVE`).
-4. **CHANGE restarts a new wave.** Editing strategy rules mid-book contaminates the experiment. On `CHANGE`, archive the old books, start a **new** campaign (new primary/shadows as needed, new `ends_ts`), and keep `logs/raw_decisions/*.jsonl` **append-only** for audit — never truncate history.
-5. **Objective keep/discard.** Promote or discard variants using paper metrics (PnL, fill churn, drawdown, gate pass rates)—our analogue of autoresearch’s fixed metric + time budget. No clear lesson → `KEEP` / `OBSERVE`; clear lesson → `CHANGE` and relaunch.
-6. **Human writes the research org; agents edit the experiment.** Standing instructions (this README, iteration-log format, routines) are the human-owned “program.” Agents may change experiment config / execution overlays and re-run; they do not invent live trading or wipe the decision history.
-7. **Paper only.** Dry-run. No live orders.
-
-Inspiration: [karpathy/autoresearch](https://github.com/karpathy/autoresearch) — propose → run under a fixed budget → evaluate → keep/discard → repeat; scale by running many candidates in parallel.
-
-## Universes
-
-| Market | Venue | Universe |
-| --- | --- | --- |
-| Crypto | Coinbase public | BTC-USD, ETH-USD, SOL-USD, XRP-USD, DOGE-USD, LINK-USD, AVAX-USD |
-| Stock | Yahoo public chart | AAPL, MSFT, NVDA, GOOGL, AMZN, META, TSLA |
-
-## Setup
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-export OPENROUTER_API_KEY=...
-python smoke_crypto.py
-python smoke_stock.py
-# or:
-python -m jev_trading.smoke crypto --duration 3600
-python -m jev_trading.smoke stock --duration 3600
+```sh
+python3 -m unittest -v test_paper
 ```
 
-## Parameter comparison (shadow books)
+The [tests](test_paper.py) use synthetic balances and Python 3.10+ only.
+They also check that missing or non-finite quotes leave the last valid
+mark intact. Without a usable quote for a symbol, the multi-symbol
+[portfolio](jev_trading/paper.py) falls back to its cost basis for equity.
+An unchanged mark can therefore mean stale data.
 
-Same Jev signals; parallel paper ledgers:
+## Reconstruct a comparison
 
-| Book | noul | confidence |
-| --- | --- | --- |
-| primary | ≥ 0.60 | ≥ 0.55 |
-| shadow_035_025 | ≥ 0.35 | ≥ 0.25 |
-| shadow_040_030 | ≥ 0.40 | ≥ 0.30 |
-| shadow_030_020 | ≥ 0.30 | ≥ 0.20 |
+- Start with [the experiment definition](docs/EXPERIMENT.md) and
+  [machine-readable configuration](jev_trading/data/experiment.json).
+  The seven-day campaign uses separate stock and crypto processes,
+  each with its own primary and comparison books.
+- Follow a [Jev](https://openrouter.ai/~typesafe/jev-latest) decision from
+  [the raw log format](logs/raw_decisions/README.md) into the paper books.
+  Some variants share a model signal. The crypto residual strategy
+  [has its own inputs](jev_trading/residual.py).
+- Compare net marks with cash and the matching random book under the
+  low and retail cost assumptions. The configured criterion also requires
+  positive retail-net results in at least four of seven daily windows.
+  A single seeded random book offers limited evidence about variability.
+- Consult the [iteration log](docs/strategy-iteration-log.md) before
+  comparing waves. Keep raw decisions append-only. A rule change belongs
+  in a fresh campaign with separate ledgers, dates and assumptions.
+  Record observations and the decision to keep, change or continue
+  observing the experiment. The process draws on
+  [autoresearch](https://github.com/karpathy/autoresearch).
 
-See `out/<market>/live.json` (`pick_dist`, `book`, `shadows`).
+## Read the campaign settings
 
-## Costs, residual shadow, baselines (campaign `G_net_fees_residual_7d`)
+The checked-in `G_net_fees_residual_7d` configuration starts each book
+at $10,000 in simulated cash. The crypto primary is `exp_G_regime_mr`,
+the stock primary is `exp_A_short`. Fees and slippage below are assumptions
+from this experiment, expressed in basis points per side in addition to
+crossing the quoted spread.
 
-- Every ledger is judged **net**: each fill pays fee + slippage per side under several scenarios
-  (crypto `low` 10+5bp, `mid` 25+5bp, `retail` 60+5bp = Coinbase Advanced <$10K taker; stock ≈0.3bp + 2/3.5/5bp slippage).
-  Net PnL = gross mark PnL − costs paid − estimated exit cost of open positions. See `cost_model` in `jev_trading/data/experiment.json`.
-- `R_residual` (crypto, not Jev-driven): fade large BTC/ETH-beta residual z-scores on a top-30 basket, low turnover (`jev_trading/residual.py`).
-- Baselines: `BASE_cash` (no trade) and random-entry books with matched turnover (`BASE_random_primary`, `BASE_random_R`).
-- Start a fresh campaign: `OPENROUTER_API_KEY=... scripts/start_campaign.sh` (key preflight, archives old `out/` books by moving them, detached runs + dashboard).
+| Market | Low | Mid | Retail |
+| --- | ---: | ---: | ---: |
+| Crypto | 15 | 30 | 65 |
+| Stock | 2.3 | 3.8 | 5.3 |
 
-## Live dashboard
+Only the low and retail scenarios count toward the success criterion.
+For each review, separate observations, lessons and a `KEEP`, `CHANGE`
+or `OBSERVE` decision. Preserve the original protocol and ledger files
+when comparing a changed strategy with earlier runs.
 
-```bash
-python dashboard/server.py
-# http://127.0.0.1:8787
-```
+## Inspect data without starting a campaign
 
-## Safety
+`python3 dashboard/server.py` serves the [dashboard](dashboard/server.py)
+on port 8787 by default. Read the campaign timestamps before interpreting
+a chart. The archive can outlast the process that generated it.
 
-Dry-run only. No live orders.
+For a separate test environment, create a virtual environment with
+`python3 -m venv .venv`. The smoke modules use the Python standard library.
+`python3 -m jev_trading.smoke --help` describes the available flags.
+
+The optional smoke entry points [crypto](smoke_crypto.py) and
+[stock](smoke_stock.py) fetch external prices and can make **billable
+OpenRouter requests** using `OPENROUTER_API_KEY`. The [campaign script](scripts/start_campaign.sh)
+also moves existing output and starts background jobs. Review the
+configuration, provider costs and data retention plan before using them.
+Neither the offline checks nor reading archived ledgers requires a key.
