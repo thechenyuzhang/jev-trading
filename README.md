@@ -1,12 +1,19 @@
-# Jev · Comparing paper ledgers on the same signals
+# Jev · When do costs reverse a paper trading result?
 
-A strategy that looks useful before costs can lose its entire margin
-through turnover. This experiment asks a narrower question. Given the
-same stream of decisions, which paper books still beat both cash and a
-turnover-matched random baseline after estimated costs?
+An early [simulation log](docs/strategy-iteration-log.md) records a more fundamental problem than trading costs. **28 of 35 stock positions lacked a quote at the last snapshot.** Treating missing prices as zero produced an apparent loss near USD 5,000. The [portfolio code](jev_trading/paper.py) now carries the last valid mark or falls back to cost basis. A flat chart can still hide stale data.
 
-The repository records simulations only. No result here establishes
-live execution quality or future returns.
+## A ranking you can reverse by hand
+
+Consider two hypothetical crypto books with all positions closed. Gross results already include the spread. Apply the campaign’s low and retail assumptions to total traded value, counting both sides. All amounts are in simulated USD.
+
+| Book | Gross profit | Traded value | Net at 15 bp | Net at 65 bp |
+| --- | ---: | ---: | ---: | ---: |
+| A | 60 | 10,000 | **45** | −5 |
+| B | 30 | 2,000 | 27 | **17** |
+
+Book A leads at low cost and loses to cash at retail cost. Book B’s smaller gross gain survives both assumptions. This arithmetic illustrates the comparison rule. It supplies no observed campaign result or evidence about live execution.
+
+The [seven-day protocol](docs/EXPERIMENT.md) also requires beating a turnover-matched random book in both scenarios and positive retail-net changes in at least four daily windows. One random seed leaves uncertainty about how much the baseline varies.
 
 ## A two-unit example you can check offline
 
@@ -25,6 +32,9 @@ mark intact. Without a usable quote for a symbol, the multi-symbol
 [portfolio](jev_trading/paper.py) falls back to its cost basis for equity.
 An unchanged mark can therefore mean stale data.
 
+<details>
+<summary>Campaign settings, baselines and strategy history</summary>
+
 ## Reconstruct a comparison
 
 - Start with [the experiment definition](docs/EXPERIMENT.md) and
@@ -36,9 +46,7 @@ An unchanged mark can therefore mean stale data.
   Some variants share a model signal. The crypto residual strategy
   [has its own inputs](jev_trading/residual.py).
 - Compare net marks with cash and the matching random book under the
-  low and retail cost assumptions. The configured criterion also requires
-  positive retail-net results in at least four of seven daily windows.
-  A single seeded random book offers limited evidence about variability.
+  low and retail cost assumptions.
 - Consult the [iteration log](docs/strategy-iteration-log.md) before
   comparing waves. Keep raw decisions append-only. A rule change belongs
   in a fresh campaign with separate ledgers, dates and assumptions.
@@ -64,7 +72,10 @@ For each review, separate observations, lessons and a `KEEP`, `CHANGE`
 or `OBSERVE` decision. Preserve the original protocol and ledger files
 when comparing a changed strategy with earlier runs.
 
-## Inspect data without starting a campaign
+</details>
+
+<details>
+<summary>Inspect the dashboard and distinguish offline checks from billable requests</summary>
 
 `python3 dashboard/server.py` serves the [dashboard](dashboard/server.py)
 on port 8787 by default. Read the campaign timestamps before interpreting
@@ -80,3 +91,5 @@ OpenRouter requests** using `OPENROUTER_API_KEY`. The [campaign script](scripts/
 also moves existing output and starts background jobs. Review the
 configuration, provider costs and data retention plan before using them.
 Neither the offline checks nor reading archived ledgers requires a key.
+
+</details>
